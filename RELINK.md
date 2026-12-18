@@ -8,8 +8,8 @@
 
 Each release of this repository includes a relink kit. A slice folder in the kit (for example `ios-device` or `ios-simulator`) holds HandCAD's core static archives.
 
-1. Get the OCCT source for the release (see `OCCT-SOURCE.md`) and, if you like, modify it.
-2. Rebuild OCCT for the slice you want with `build/build-occt.sh` (it reads `build/occt.env`).
+1. Get the OCCT source for the release (see `OCCT-SOURCE.md`) and, if you like, modify it. From HandCAD 1.1.0 on, HandCAD's build also applies the two patches in `build/occt-patches/`; keep them, change them or leave them out, as you wish.
+2. Rebuild OCCT for the slice you want with `build/build-occt.sh` (it reads `build/occt.env` and applies `build/occt-patches/`).
 3. Merge HandCAD's archives with your rebuilt OCCT libraries:
 
 ```

@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
-# Build the pinned OCCT release (build/occt.env) as static libraries with a
+# Build the pinned OCCT release (core/tools/occt.env) as static libraries with a
 # minimal module set: FoundationClasses, ModelingData, ModelingAlgorithms,
 # DataExchange. No Draw, Tcl/Tk, OpenGL, FreeType, X11 or samples.
 #
-# Usage: build/build-occt.sh [host|ios-device|ios-simulator|macos]
+# Usage: core/tools/build-occt.sh [host|ios-device|ios-simulator|macos]
 #   macos: arm64, minimum macOS $HANDCAD_MACOS_DEPLOYMENT_TARGET (default 14.0) — the
 #          xcframework's macOS slice for HandCADKit's `swift test`. `host` uses the
 #          toolchain default (on a Mac, the running macOS version).
 #
-# Layout (outside the repo; override the root with HANDCAD_BUILD_ROOT):
-#   $HANDCAD_BUILD_ROOT/occt/src                     pinned source checkout
-#   $HANDCAD_BUILD_ROOT/occt/<ver>/build-<platform>  build tree (deleted unless KEEP_OCCT_BUILD=1)
-#   $HANDCAD_BUILD_ROOT/occt/<ver>/install-<platform> install prefix (find_package(OpenCASCADE))
+# Patches: core/tools/occt-patches/*.patch are applied, in name order, to a copy of the
+# pinned checkout (the shared checkout itself stays pristine). OCCT_PATCH_LEVEL in occt.env
+# names the build, so patched and unpatched installs sit side by side.
+#
+# Layout (outside the repo; override the root with HANDCAD_BUILD_ROOT; <id> = <ver>-<level>):
+#   $HANDCAD_BUILD_ROOT/occt/src                     pinned source checkout (unmodified)
+#   $HANDCAD_BUILD_ROOT/occt/<id>/src                that checkout with the patches applied
+#   $HANDCAD_BUILD_ROOT/occt/<id>/build-<platform>   build tree (deleted unless KEEP_OCCT_BUILD=1)
+#   $HANDCAD_BUILD_ROOT/occt/<id>/install-<platform> install prefix (find_package(OpenCASCADE)),
+#                                                    with the license texts and occt-patches/
 set -euo pipefail
 
 PLATFORM="${1:-host}"
@@ -20,25 +26,61 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/occt.env"
 
 ROOT="${HANDCAD_BUILD_ROOT:-$HOME/Developer/.handcad-build}"
-SRC="$ROOT/occt/src"
-BUILD="$ROOT/occt/$OCCT_VERSION/build-$PLATFORM"
-PREFIX="$ROOT/occt/$OCCT_VERSION/install-$PLATFORM"
+PRISTINE="$ROOT/occt/src"
+OCCT_ID="$OCCT_VERSION${OCCT_PATCH_LEVEL:+-$OCCT_PATCH_LEVEL}"
+BUILD="$ROOT/occt/$OCCT_ID/build-$PLATFORM"
+PREFIX="$ROOT/occt/$OCCT_ID/install-$PLATFORM"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 
-if [[ -f "$PREFIX/.handcad-occt-$OCCT_COMMIT" ]]; then
-  echo "OCCT $OCCT_VERSION ($PLATFORM) already installed at $PREFIX"
+PATCHES=()
+for p in "$HERE"/occt-patches/*.patch; do [[ -e "$p" ]] && PATCHES+=("$p"); done
+if [[ ${#PATCHES[@]} -gt 0 && -z "${OCCT_PATCH_LEVEL:-}" ]]; then
+  echo "error: core/tools/occt-patches has patches but occt.env sets no OCCT_PATCH_LEVEL" >&2
+  exit 1
+fi
+# The install marker names the commit and the exact patch set, so a changed patch rebuilds.
+if [[ ${#PATCHES[@]} -gt 0 ]]; then
+  PATCH_DIGEST="$(cat "${PATCHES[@]}" | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-16)"
+else
+  PATCH_DIGEST="none"
+fi
+MARKER="$PREFIX/.handcad-occt-$OCCT_COMMIT-$PATCH_DIGEST"
+
+if [[ -f "$MARKER" ]]; then
+  echo "OCCT $OCCT_ID ($PLATFORM) already installed at $PREFIX"
   exit 0
 fi
 
 # --- source at the pinned commit -------------------------------------------
-if [[ ! -d "$SRC/.git" ]]; then
-  git clone --depth 1 --branch "$OCCT_TAG" "$OCCT_REPO" "$SRC"
+if [[ ! -d "$PRISTINE/.git" ]]; then
+  git clone --depth 1 --branch "$OCCT_TAG" "$OCCT_REPO" "$PRISTINE"
 fi
-actual="$(git -C "$SRC" rev-parse HEAD)"
+actual="$(git -C "$PRISTINE" rev-parse HEAD)"
 if [[ "$actual" != "$OCCT_COMMIT" ]]; then
-  echo "error: $SRC is at $actual, expected $OCCT_COMMIT ($OCCT_TAG)." >&2
-  echo "       Delete $SRC or check out $OCCT_TAG." >&2
+  echo "error: $PRISTINE is at $actual, expected $OCCT_COMMIT ($OCCT_TAG)." >&2
+  echo "       Delete $PRISTINE or check out $OCCT_TAG." >&2
   exit 1
+fi
+if ! git -C "$PRISTINE" diff --quiet HEAD; then
+  echo "error: $PRISTINE has local changes; HandCAD's patches go in core/tools/occt-patches." >&2
+  exit 1
+fi
+
+# --- patches: a fresh copy of the checkout, every patch applied -------------
+SRC="$PRISTINE"
+if [[ ${#PATCHES[@]} -gt 0 ]]; then
+  SRC="$ROOT/occt/$OCCT_ID/src"
+  stamp="$SRC/.handcad-patched-$OCCT_COMMIT-$PATCH_DIGEST"
+  if [[ ! -f "$stamp" ]]; then
+    rm -rf "$SRC"
+    mkdir -p "$(dirname "$SRC")"
+    cp -c -R "$PRISTINE" "$SRC" 2>/dev/null || cp -R "$PRISTINE" "$SRC"  # APFS clone where available
+    for p in "${PATCHES[@]}"; do
+      git -C "$SRC" apply --whitespace=nowarn "$p"
+      echo "applied $(basename "$p")"
+    done
+    touch "$stamp"
+  fi
 fi
 
 # --- platform flags ---------------------------------------------------------
@@ -87,10 +129,16 @@ cmake --build "$BUILD" --parallel "$JOBS"
 cmake --install "$BUILD"
 end=$(date +%s)
 
-# License texts travel with every install.
+# Licence texts and the applied patches travel with every install (notices screen, relink kit).
 cp "$SRC/LICENSE_LGPL_21.txt" "$SRC/OCCT_LGPL_EXCEPTION.txt" "$PREFIX/"
-touch "$PREFIX/.handcad-occt-$OCCT_COMMIT"
-echo "OCCT $OCCT_VERSION ($PLATFORM) built in $((end - start)) s -> $PREFIX"
+rm -rf "$PREFIX/occt-patches"
+if [[ ${#PATCHES[@]} -gt 0 ]]; then
+  mkdir -p "$PREFIX/occt-patches"
+  cp "${PATCHES[@]}" "$PREFIX/occt-patches/"
+fi
+rm -f "$PREFIX"/.handcad-occt-*
+touch "$MARKER"
+echo "OCCT $OCCT_ID ($PLATFORM) built in $((end - start)) s -> $PREFIX"
 
 if [[ "${KEEP_OCCT_BUILD:-0}" != "1" ]]; then
   rm -rf "$BUILD"
