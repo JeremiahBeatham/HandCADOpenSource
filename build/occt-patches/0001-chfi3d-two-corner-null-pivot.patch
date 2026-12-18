@@ -1,0 +1,35 @@
+HandCAD patch 0001 for OCCT 7.9.3 (V7_9_3, a016080b): ChFi3d_FilBuilder::PerformTwoCorner null pivot.
+
+Two fillet stripes ending at one vertex on different edges (no common pivot edge, yapiv false),
+on the same side of their common face, with no toric corner: the filling branch called
+Hpivot->Trim() on a null handle and the process died with SIGSEGV (HandCAD TestFlight 1.1.0
+build 442, "Profile select crash"; a 14-edge fillet round the top rim of Part 19). Fall back to
+PerformMoreThreeCorner, as this function already does elsewhere when it finds no pivot; if that
+gives no full result, throw Standard_Failure, which ChFi3d_Builder::Compute catches, so the
+fillet is not done instead of crashing. Applied by core/tools/build-occt.sh with `git apply`.
+License: LGPL-2.1 with the Open CASCADE Exception 1.0, as the file it changes.
+
+--- a/src/ChFi3d/ChFi3d_FilBuilder_C2.cxx
++++ b/src/ChFi3d/ChFi3d_FilBuilder_C2.cxx
+@@ -569,6 +569,21 @@
+         }
+         else
+         {
++          // HandCAD patch 0001: the pivot curve exists only when both stripes end on the same
++          // edge (yapiv). When they end on different edges, Hpivot is null and Trim() below
++          // dereferenced it (SIGSEGV). Fall back to the n-corner algorithm, as this function
++          // already does when it finds no pivot; if that gives no full result, fail the vertex
++          // (Compute() catches Standard_Failure, so the fillet is simply not done).
++          if (Hpivot.IsNull())
++          {
++            done = Standard_True;
++            PerformMoreThreeCorner(Index, 2);
++            if (!done)
++            {
++              throw Standard_Failure("ChFi3d_FilBuilder::PerformTwoCorner: no pivot edge");
++            }
++            return;
++          }
+           Handle(Adaptor3d_Curve) HPivTrim =
+             Hpivot->Trim(Min(parCP1, parCP2), Max(parCP1, parCP2), tolesp);
+           Bpiv = new GeomFill_SimpleBound(HPivTrim, tolapp3d, 2.e-4);

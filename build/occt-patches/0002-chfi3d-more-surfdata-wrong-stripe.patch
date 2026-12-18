@@ -1,0 +1,53 @@
+HandCAD patch 0002 for OCCT 7.9.3 (V7_9_3, a016080b): ChFi3d_Builder::PerformMoreSurfdata reads the wrong stripe.
+
+PerformMoreSurfdata works on the stripe at one vertex (aStripe) and computes anInd as an index
+into that stripe's SurfData, but it read the neighbor surface from
+myListStripe.First()->SetOfSurfData()->Value(anInd): the first stripe of the whole builder.
+When that is another stripe with fewer SurfData, the index is out of range. Release builds
+(No_Exception) don't range-check NCollection_Sequence::Value, which then leaves that sequence's
+cached cursor past its end, and the next in-range Value() on it walks to a null node.
+ChFi3d_StripeEdgeInter read through it (null + 0x10, SIGSEGV; HandCAD TestFlight 1.1.0 build 442,
+"Fail on the inner fillet": four concave slot-floor edges of Part 19). Read aStripe's own
+SurfData, and throw Standard_Failure (caught by ChFi3d_Builder::Compute, so the fillet is not
+done) if either index this function uses is out of that stripe's range.
+Applied by core/tools/build-occt.sh with `git apply`. License: LGPL-2.1 with the Open CASCADE
+Exception 1.0, as the file it changes.
+
+--- a/src/ChFi3d/ChFi3d_Builder_C1.cxx
++++ b/src/ChFi3d/ChFi3d_Builder_C1.cxx
+@@ -3407,6 +3407,16 @@
+   ChFiDS_CommonPoint         aCP1;
+   ChFiDS_CommonPoint         aCP2;
+ 
++  // HandCAD patch 0002: every index below is into this stripe's own SurfData; refuse the
++  // vertex when one is out of range (release builds don't range-check Value()).
++  {
++    const Standard_Integer anIndPrevCheck = (aSens == 1) ? anInd + 1 : anInd - 1;
++    if (anInd < 1 || anInd > aSeqSurfData.Length() || anIndPrevCheck < 1
++        || anIndPrevCheck > aSeqSurfData.Length())
++    {
++      throw Standard_Failure("ChFi3d_Builder::PerformMoreSurfdata: SurfData index out of range");
++    }
++  }
+   aSurfData = aSeqSurfData.Value(anInd);
+ 
+   aCP1 = aSurfData->Vertex(isFirst, 1);
+@@ -3499,10 +3509,15 @@
+ 
+   // determination of neighbor surface
+   Standard_Integer indSurface;
+-  if (is1stCP1OnArc)
+-    indSurface = myListStripe.First()->SetOfSurfData()->Value(anInd)->IndexOfS1();
++  // HandCAD patch 0002: anInd indexes this vertex's stripe (aStripe). The original read
++  // myListStripe.First(), another stripe whenever this one is not first in the list: out of
++  // range there, NCollection_Sequence::Value (unchecked in release) left that sequence's
++  // cursor past its end, and the next Value() on it returned a null node
++  // (ChFi3d_StripeEdgeInter read null + 0x10, SIGSEGV).
++  if (is1stCP1OnArc)
++    indSurface = aSeqSurfData.Value(anInd)->IndexOfS1();
+   else
+-    indSurface = myListStripe.First()->SetOfSurfData()->Value(anInd)->IndexOfS2();
++    indSurface = aSeqSurfData.Value(anInd)->IndexOfS2();
+ 
+   aNeighborFace = TopoDS::Face(myDS->Shape(indSurface));
+ 
